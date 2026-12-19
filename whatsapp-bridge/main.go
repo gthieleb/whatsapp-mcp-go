@@ -921,7 +921,80 @@ func getWebhookURL() string {
 	return webhookURLVal
 }
 
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+// webhookTimestamp renders a timestamp as RFC 3339 in UTC because the webhook
+// receiver decodes the field into a Go time.Time via time.RFC3339.
+func webhookTimestamp(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// webhookMessage carries the parts of an incoming message the webhook body is
+// built from.
+type webhookMessage struct {
+	ChatJID   string
+	Sender    string
+	Content   string
+	IsFromMe  bool
+	Timestamp time.Time
+	PushName  string
+	MessageID string
+	MediaType string
+	Filename  string
+}
+
+// buildWebhookPayload renders the JSON body posted to WEBHOOK_URL. It is a
+// separate function so a test can decode the body without a network.
+func buildWebhookPayload(m webhookMessage) ([]byte, error) {
+	return json.Marshal(map[string]interface{}{
+		"chat_jid":   m.ChatJID,
+		"sender":     m.Sender,
+		"content":    m.Content,
+		"is_from_me": m.IsFromMe,
+		"timestamp":  webhookTimestamp(m.Timestamp),
+		"push_name":  m.PushName,
+		"is_group":   strings.Contains(m.ChatJID, "@g.us"),
+		"message_id": m.MessageID,
+		"media_type": m.MediaType,
+		"filename":   m.Filename,
+	})
+}
+
+// deliverWebhook posts one webhook body and makes delivery failures visible: a
+// transport error or any status outside 2xx logs a warning naming the message
+// id and counts the failure in the shared state, a 2xx resets the count. There
+// is no retry; the consumer's poll covers a gap.
+func deliverWebhook(httpClient *http.Client, url string, body []byte, messageID string, state *wastate.State) {
+	if url == "" {
+		return
+	}
+
+	resp, err := httpClient.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		slog.Warn("webhook delivery failed",
+			"message_id", messageID,
+			"status", 0,
+			"err", err,
+		)
+		state.RecordWebhookFailure()
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		slog.Warn("webhook delivery failed",
+			"message_id", messageID,
+			"status", resp.StatusCode,
+			"url", url,
+		)
+		state.RecordWebhookFailure()
+		return
+	}
+
+	state.ResetWebhookFailures()
+	slog.Info("Webhook sent", "message_id", messageID, "status", resp.StatusCode)
+}
+
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, state *wastate.State, msg *events.Message, logger waLog.Logger) {
 	chatJID := normalizeUserJID(client, msg.Info.Chat).String()
 	sender := normalizeUserJID(client, msg.Info.Sender).User
 
@@ -972,39 +1045,22 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		slog.Info("message", "ts", timestamp, "direction", direction, "sender", sender)
 		slog.Debug("message body", "content", content)
 	}
-	go func(msgID string, chat string) {
-		webhookURL := getWebhookURL()
-		if webhookURL == "" {
-			return
-		}
-
-		payload := map[string]interface{}{
-			"chat_jid":   chat,
-			"sender":     msg.Info.Sender.User,
-			"content":    extractTextContent(msg.Message),
-			"is_from_me": msg.Info.IsFromMe,
-			"timestamp":  msg.Info.Timestamp.String(),
-			"push_name":  msg.Info.PushName,
-			"is_group":   strings.Contains(chat, "@g.us"),
-			"message_id": msgID,
-			"media_type": mediaType,
-			"filename":   filename,
-		}
-
-		jsonData, _ := json.Marshal(payload)
-
-		resp, err := webhookClient.Post(webhookURL, "application/json", bytes.NewBuffer(jsonData))
-		if err != nil {
-			log.Println("Webhook POST error:", err)
-			return
-		}
-		defer resp.Body.Close()
-
-		slog.Info("Webhook sent",
-			"message_id", msgID,
-			"chat_jid", chat,
-		)
-	}(msg.Info.ID, chatJID)
+	webhookBody, err := buildWebhookPayload(webhookMessage{
+		ChatJID:   chatJID,
+		Sender:    msg.Info.Sender.User,
+		Content:   content,
+		IsFromMe:  msg.Info.IsFromMe,
+		Timestamp: msg.Info.Timestamp,
+		PushName:  msg.Info.PushName,
+		MessageID: msg.Info.ID,
+		MediaType: mediaType,
+		Filename:  filename,
+	})
+	if err != nil {
+		logger.Warnf("Failed to build webhook payload: %v", err)
+		return
+	}
+	go deliverWebhook(webhookClient, getWebhookURL(), webhookBody, msg.Info.ID, state)
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -1584,19 +1640,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 		handleContactsEndpoint(messageStore, w, r)
 	})
 
-	apiMux.HandleFunc("/auth/status", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		respondJSON(w, http.StatusOK, map[string]any{
-			"connected":        state.Connected(),
-			"logged_in":        state.LoggedIn(),
-			"pairing_required": state.PairingRequired(),
-			"qr_stale":         state.QRStale(),
-			"wa_version":       state.WAVersion(),
-		})
-	})
+	apiMux.HandleFunc("/auth/status", handleAuthStatus(state))
 
 	apiMux.HandleFunc("/auth/pairing-qr", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -1619,6 +1663,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(png)
 	})
+
+	// Groups and the profile text: one shared write budget paces every write
+	// route, reads stay unpaced.
+	newGroupsAPI(client, ownJID(client), newWriteBudgetFromEnv(time.Now)).register(apiMux)
 
 	// Authentication
 	protected := auth.JwtAuthMiddleware(cfg, apiMux)
@@ -1645,6 +1693,26 @@ func respondError(w http.ResponseWriter, status int, msg string) {
 	respondJSON(w, status, map[string]string{
 		"error": msg,
 	})
+}
+
+// handleAuthStatus serves GET /api/auth/status: the connection state a consumer
+// polls before sending, plus the number of consecutive webhook delivery
+// failures (zero after a successful post).
+func handleAuthStatus(state *wastate.State) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		respondJSON(w, http.StatusOK, map[string]any{
+			"connected":        state.Connected(),
+			"logged_in":        state.LoggedIn(),
+			"pairing_required": state.PairingRequired(),
+			"qr_stale":         state.QRStale(),
+			"wa_version":       state.WAVersion(),
+			"webhook_failures": state.WebhookFailures(),
+		})
+	}
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
@@ -2929,7 +2997,7 @@ func main() {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			handleMessage(client, messageStore, v, logger)
+			handleMessage(client, messageStore, state, v, logger)
 
 		case *events.HistorySync:
 			handleHistorySync(client, messageStore, v, logger)

@@ -181,6 +181,194 @@ Override with `AUTH_LOGIN_RATE=<count>/<window>` (e.g. `10/30s`). Behind a
 reverse proxy, terminate rate limiting upstream — the bridge currently uses
 `r.RemoteAddr` and does not consult `X-Forwarded-For`.
 
+### Webhook delivery
+
+With `WEBHOOK_URL` set, the bridge posts one JSON body for every incoming
+message that has text or media. An empty `WEBHOOK_URL` disables the webhook and
+no request is made.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `chat_jid` | string | Chat or group the message belongs to (`...@s.whatsapp.net` or `...@g.us`) |
+| `sender` | string | Sender's phone-number part |
+| `content` | string | Text content, empty for media-only messages |
+| `is_from_me` | bool | Whether the linked account sent the message |
+| `timestamp` | string | Message time as RFC 3339 in UTC with sub-second precision |
+| `push_name` | string | Sender's push name |
+| `is_group` | bool | Whether the chat is a group (`@g.us`) |
+| `message_id` | string | WhatsApp message id |
+| `media_type` | string | `image`, `video`, `audio`, `document`, or empty for text |
+| `filename` | string | Stored media filename, empty for text |
+
+`timestamp` is written as RFC 3339 in UTC with sub-second precision, for example
+`2026-12-18T21:34:48.603Z`. A receiver can therefore decode it straight into a
+time value instead of parsing Go's default time rendering. A source time in a
+non-UTC location is converted, so the same instant always arrives in UTC.
+
+```json
+{
+  "chat_jid": "120363021800000001@g.us",
+  "sender": "491700000002",
+  "content": "hello",
+  "is_from_me": false,
+  "timestamp": "2026-12-18T21:34:48.603Z",
+  "push_name": "Gunnar",
+  "is_group": true,
+  "message_id": "ABCDEF123456",
+  "media_type": "",
+  "filename": ""
+}
+```
+
+**Delivery failures are visible.** The bridge inspects the response status. Any
+status outside 2xx and every transport error logs a warning naming the status
+code and the message id, and increments a consecutive failure count. A
+successful post resets that count to zero. `GET /api/auth/status` exposes the
+count as `webhook_failures`:
+
+```json
+{
+  "connected": true,
+  "logged_in": true,
+  "pairing_required": false,
+  "qr_stale": false,
+  "wa_version": "2.3000.1030000000",
+  "webhook_failures": 0
+}
+```
+
+The bridge does not retry a failed post: the consumer's poll covers that gap,
+and a retry loop here would need its own bounds.
+
+### Group and profile endpoints
+
+The bridge exposes WhatsApp group work and the profile "about" text under
+`/api/...`. Every call needs the bearer token from `/auth/login`.
+
+#### Read a group
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/groups/120363021800000001@g.us
+```
+
+```json
+{
+  "success": true,
+  "message": "Group info",
+  "jid": "120363021800000001@g.us",
+  "name": "Familie",
+  "description": "Weekly sync",
+  "announce": true,
+  "locked": true,
+  "join_approval": false,
+  "ephemeral": 86400,
+  "participants": [
+    {
+      "jid": "491700000001@s.whatsapp.net",
+      "phone_number": "491700000001",
+      "role": "superadmin",
+      "is_self": true
+    },
+    {
+      "jid": "491700000002@s.whatsapp.net",
+      "phone_number": "491700000002",
+      "role": "member",
+      "is_self": false
+    }
+  ]
+}
+```
+
+`description` is the group's WhatsApp topic. `ephemeral` is the disappearing
+messages timer in seconds (`0` when off). `role` is `superadmin`, `admin` or
+`member`; `is_self` marks the linked account. `phone_number` is omitted when
+WhatsApp does not disclose it. An unknown group answers `404`, a WhatsApp-side
+failure `502`, both as JSON with `success: false`.
+
+#### Create a group
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Projekt","participants":["491700000002","491700000003@s.whatsapp.net"]}' \
+  http://localhost:8080/api/groups
+# {"success":true,"message":"Group created","jid":"120363021800000099@g.us"}
+```
+
+`name` is required and limited to 25 characters. `participants` must not be
+empty; each entry is an international phone number (a leading `+` is accepted)
+or a user JID. A missing name, a name longer than 25 characters, an empty
+participant list or an unresolvable participant answers `400` before WhatsApp is
+contacted.
+
+When WhatsApp refuses a participant while creating the group, the answer is
+`502` and names the participant; `success` stays `false` even though the group
+exists:
+
+```json
+{
+  "success": false,
+  "message": "WhatsApp refused participant 491700000002@s.whatsapp.net; the group 120363021800000099@g.us was created without them",
+  "jid": "120363021800000099@g.us",
+  "failed_participants": [{"jid": "491700000002@s.whatsapp.net", "error": 403}]
+}
+```
+
+#### Update a group
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Projekt 2027","announce":true,"ephemeral":"7d"}' \
+  http://localhost:8080/api/groups/120363021800000001@g.us
+# {"success":true,"message":"3 of 3 fields applied","applied":["name","announce","ephemeral"],"failed":[]}
+```
+
+Only the fields present in the body are changed, from `name`, `description`,
+`announce`, `locked`, `join_approval` and `ephemeral` (`off`, `24h`, `7d`,
+`90d`). An unknown field, an invalid `ephemeral` value, an empty name, a name
+over 25 characters and an empty body answer `400` before any change is sent.
+
+Fields are applied one after another. `applied` lists what changed, `failed`
+names each refused field with its reason, and `success` is true only when every
+requested field was applied. The status is `200` when at least one field
+changed; when none did, it is the mapped error status (`403` for a missing
+permission, `404` for an unknown group, `502` for a WhatsApp-side failure):
+
+```json
+{
+  "success": false,
+  "message": "1 of 2 fields applied",
+  "applied": ["name"],
+  "failed": [{"field": "description", "reason": "info query returned status 403: forbidden"}]
+}
+```
+
+The description is written through the topic call with a fresh topic id, so the
+bridge always reads the current topic first.
+
+#### Set the profile about text
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"about":"Available 9 to 17"}' \
+  http://localhost:8080/api/profile/about
+# {"success":true,"message":"Profile about text updated","about":"Available 9 to 17"}
+```
+
+An empty text answers `400`. The response returns the text the bridge handed to
+WhatsApp.
+
+#### Safety: read-only switch and write budget
+
+The two group writes and the profile write answer `403` with a JSON error when
+`READ_ONLY` is enabled and do not contact WhatsApp. Reads stay available.
+
+All three write endpoints share one budget of **10 writes per minute** with a
+burst of 2. Override the rate with `WRITE_BUDGET_PER_MIN=<count>`; an unset or
+invalid value falls back to 10. Above the budget a call answers `429` with a
+`Retry-After` header in whole seconds and may be retried after that delay.
+`/api/send` keeps its own behaviour and is not part of this budget.
+
 ## Architecture Overview
 
 This application consists of two main components:
