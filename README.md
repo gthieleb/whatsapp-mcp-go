@@ -391,6 +391,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **list_messages**: Retrieve messages with optional filters and context
 - **list_chats**: List available chats with metadata
 - **get_chat**: Get information about a specific chat
+- **get_group**: Get a group's name, description, `announce` and `locked` settings, join approval, disappearing-message timer in seconds and its participants with JID, phone number, role and self flag. Available in read-only mode.
 - **get_direct_chat_by_contact**: Find a direct chat with a specific contact
 - **get_contact_chats**: List all chats involving a specific contact
 - **get_last_interaction**: Get the most recent message with a contact
@@ -404,6 +405,9 @@ Send tools, available only when `READ_ONLY=false` is set for **both** the bridge
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
+- **create_group**: Create a group from a name and a non-empty list of participants as JIDs or international phone numbers, and return the new group JID
+- **update_group**: Change a group's name, description, announce, locked, join approval or disappearing-message timer (`off`, `24h`, `7d`, `90d`), and report per-field success
+- **set_profile_about**: Set the profile about text
 
 ### Media Handling Features
 
