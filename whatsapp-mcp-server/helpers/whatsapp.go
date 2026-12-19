@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -274,4 +275,110 @@ func DownloadMedia(messageID, chatJID string) (string, error) {
 
 	log.Printf("Media downloaded: %s", path)
 	return path, nil
+}
+
+// bridgeResponse is the raw answer of one bridge call. Every HTTP answer is a
+// response; only a transport failure surfaces as an error, so callers decide
+// how to read a refusal.
+type bridgeResponse struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+}
+
+// bridgeError is a non-2xx answer from the bridge: the status it used, the
+// human readable message it sent and, for 429, the wait it asked for.
+type bridgeError struct {
+	StatusCode int
+	Message    string
+	RetryAfter time.Duration
+}
+
+func (e *bridgeError) Error() string {
+	text := fmt.Sprintf("bridge answered %d", e.StatusCode)
+	if e.Message != "" {
+		text += ": " + e.Message
+	}
+	if e.RetryAfter > 0 {
+		text += fmt.Sprintf(" (retry after %d seconds)", int(e.RetryAfter.Seconds()))
+	}
+	return text
+}
+
+// doBridgeRequest sends one JSON request to the bridge with the shared token
+// and base URL. The body of every answer is returned unread by the caller.
+func doBridgeRequest(method, path string, payload any) (*bridgeResponse, error) {
+	token, err := GetOrRefreshJwtToken()
+	if err != nil {
+		return nil, fmt.Errorf("authentication failed: %w", err)
+	}
+
+	var reqBody io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode request: %w", err)
+		}
+		reqBody = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequest(method, apiBaseURL+path, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	client := &http.Client{Timeout: apiTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	return &bridgeResponse{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header,
+		Body:       body,
+	}, nil
+}
+
+// apiError turns a non-2xx answer into the refusal it represents.
+func (r *bridgeResponse) apiError() *bridgeError {
+	return &bridgeError{
+		StatusCode: r.StatusCode,
+		Message:    errorMessage(r.Body),
+		RetryAfter: retryAfter(r.Header),
+	}
+}
+
+// errorMessage reads the message field of a bridge error body. Newer endpoints
+// answer JSON, older ones plain text; both are passed through.
+func errorMessage(body []byte) string {
+	var envelope struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil {
+		return envelope.Message
+	}
+	return strings.TrimSpace(string(body))
+}
+
+// retryAfter reads the whole-second Retry-After header, zero when absent or
+// unusable.
+func retryAfter(header http.Header) time.Duration {
+	raw := strings.TrimSpace(header.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }
