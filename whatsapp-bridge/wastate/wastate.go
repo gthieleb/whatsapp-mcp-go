@@ -4,14 +4,16 @@ import "sync"
 
 // State tracks the WhatsApp client's connection + login state, the
 // current pairing QR PNG bytes (populated only while pairing is required),
-// and the most recent WhatsApp Web client version string applied to the store.
+// the most recent WhatsApp Web client version string applied to the store,
+// and the number of consecutive outgoing webhook delivery failures.
 type State struct {
-	mu           sync.RWMutex
-	connected    bool
-	loggedIn     bool
-	pairingQRPNG []byte
-	qrStale      bool
-	waVersion    string
+	mu              sync.RWMutex
+	connected       bool
+	loggedIn        bool
+	pairingQRPNG    []byte
+	qrStale         bool
+	waVersion       string
+	webhookFailures int
 }
 
 func New() *State {
@@ -103,4 +105,26 @@ func (s *State) SetWAVersion(v string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.waVersion = v
+}
+
+// WebhookFailures returns the number of consecutive failed webhook deliveries.
+func (s *State) WebhookFailures() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.webhookFailures
+}
+
+// RecordWebhookFailure counts one failed delivery and returns the new count.
+func (s *State) RecordWebhookFailure() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webhookFailures++
+	return s.webhookFailures
+}
+
+// ResetWebhookFailures clears the count after a successful delivery.
+func (s *State) ResetWebhookFailures() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webhookFailures = 0
 }

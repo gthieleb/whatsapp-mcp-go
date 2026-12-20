@@ -45,8 +45,9 @@ func isLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// InitMcpTool initializes MCP tool for the MCP server
-func InitMcpTool() {
+// newMCPServer registers every tool the current READ_ONLY setting allows. It is
+// separate from InitMcpTool so tests can list the tools without serving.
+func newMCPServer() *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "whatsapp-mcp",
 		Version: "v1.0.0",
@@ -77,6 +78,13 @@ func InitMcpTool() {
 		Description: "Get metadata of a specific WhatsApp chat by JID.",
 	}, getChatHandler)
 
+	// Reading a group changes nothing, so get_group stays available in
+	// read-only mode as well.
+	mcp.AddTool[getGroupInput, any](server, &mcp.Tool{
+		Name:        "get_group",
+		Description: "Get a WhatsApp group by JID: name, description, announce and locked settings, join approval, disappearing message timer in seconds and the participants with JID, phone number, role and whether it is this account.",
+	}, getGroupHandler)
+
 	mcp.AddTool[getDirectChatByContactInput, any](server, &mcp.Tool{
 		Name:        "get_direct_chat_by_contact",
 		Description: "Get direct (1:1) chat metadata by contact phone number.",
@@ -92,10 +100,11 @@ func InitMcpTool() {
 		Description: "Get most recent WhatsApp message involving the contact.",
 	}, getLastInteractionHandler)
 
-	// READ_ONLY=true (the default) leaves the send tools out entirely, so the
-	// model never sees them. Set READ_ONLY=false to enable sending.
+	// READ_ONLY=true (the default) leaves the send and group-write tools out
+	// entirely, so the model never sees them. Set READ_ONLY=false to enable
+	// sending and group or profile changes.
 	if IsReadOnly() {
-		slog.Info("READ_ONLY enabled: send_message, send_file and send_audio_message are not registered")
+		slog.Info("READ_ONLY enabled: send_message, send_file, send_audio_message, create_group, update_group and set_profile_about are not registered")
 	} else {
 		mcp.AddTool[sendMessageInput, map[string]any](server, &mcp.Tool{
 			Name:        "send_message",
@@ -111,6 +120,21 @@ func InitMcpTool() {
 			Name:        "send_audio_message",
 			Description: "Send audio/voice message (converted to Opus .ogg if needed).",
 		}, sendAudioMessageHandler)
+
+		mcp.AddTool[createGroupInput, map[string]any](server, &mcp.Tool{
+			Name:        "create_group",
+			Description: "Create a WhatsApp group from a name and a non-empty list of participants given as JIDs or international phone numbers. Returns the new group JID.",
+		}, createGroupHandler)
+
+		mcp.AddTool[updateGroupInput, map[string]any](server, &mcp.Tool{
+			Name:        "update_group",
+			Description: "Change a WhatsApp group. Pass a group JID and any subset of name, description, announce, locked, join_approval and ephemeral (off, 24h, 7d, 90d). Reports per-field success and never claims a partial change as done.",
+		}, updateGroupHandler)
+
+		mcp.AddTool[setProfileAboutInput, map[string]any](server, &mcp.Tool{
+			Name:        "set_profile_about",
+			Description: "Set the about text of the WhatsApp profile.",
+		}, setProfileAboutHandler)
 	}
 
 	mcp.AddTool[downloadMediaInput, map[string]any](server, &mcp.Tool{
@@ -127,6 +151,13 @@ func InitMcpTool() {
 		Name:        "get_pairing_qr",
 		Description: "Fetch the WhatsApp pairing QR as a PNG image. Returns image content when pairing is required; returns a text message when the bridge is already logged in or pairing has not started.",
 	}, getPairingQrHandler)
+
+	return server
+}
+
+// InitMcpTool builds the MCP server and serves it over stdio or HTTP.
+func InitMcpTool() {
+	server := newMCPServer()
 
 	isHttp := strings.ToLower(ReadEnv("IS_HTTP", "false")) == "true" ||
 		strings.ToLower(ReadEnv("IS_HTTP", "0")) == "1"

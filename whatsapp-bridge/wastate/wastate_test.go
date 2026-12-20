@@ -66,3 +66,50 @@ func TestQRStaleConcurrent(t *testing.T) {
 		t.Fatal("final state after even writes must be clean")
 	}
 }
+
+// TestWebhookFailureCounter covers the consecutive webhook failure count that
+// /auth/status exposes: increments on every failure, back to zero on success.
+func TestWebhookFailureCounter(t *testing.T) {
+	s := New()
+	if got := s.WebhookFailures(); got != 0 {
+		t.Fatalf("fresh state must report 0, got %d", got)
+	}
+
+	if got := s.RecordWebhookFailure(); got != 1 {
+		t.Fatalf("first failure must report 1, got %d", got)
+	}
+	if got := s.RecordWebhookFailure(); got != 2 {
+		t.Fatalf("second failure must report 2, got %d", got)
+	}
+	if got := s.WebhookFailures(); got != 2 {
+		t.Fatalf("counter must stay at 2, got %d", got)
+	}
+
+	s.ResetWebhookFailures()
+	if got := s.WebhookFailures(); got != 0 {
+		t.Fatalf("reset must clear the counter, got %d", got)
+	}
+
+	// After a reset the next failure starts again at one.
+	if got := s.RecordWebhookFailure(); got != 1 {
+		t.Fatalf("failure after reset must report 1, got %d", got)
+	}
+}
+
+// TestWebhookFailureCounterConcurrent guards the mutex contract while the
+// delivery goroutines count failures.
+func TestWebhookFailureCounterConcurrent(t *testing.T) {
+	s := New()
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.RecordWebhookFailure()
+		}()
+	}
+	wg.Wait()
+	if got := s.WebhookFailures(); got != 50 {
+		t.Fatalf("every concurrent failure must be counted, got %d", got)
+	}
+}
